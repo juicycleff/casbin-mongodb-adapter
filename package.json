@@ -1,6 +1,6 @@
 {
   "name": "casbin-mongodb-adapter",
-  "version": "1.3.2",
+  "version": "2.0.0",
   "description": "MongoDB adapter for Casbin",
   "keywords": [
     "casbin",
