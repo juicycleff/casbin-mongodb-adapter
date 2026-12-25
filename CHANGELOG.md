@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### 1.3.2 (2026-12-24)
+
+A safety release. Upgrade from any earlier version. There is nothing to migrate.
+
+
+### Bug Fixes
+
+* rules can have any number of values
+* values are stored and matched as text, the way Casbin compares them
+* `removeFilteredPolicy` accepts only text values, and refuses a filter without any value
+* `savePolicy` writes only what changed, new rules first, and keeps your indexes
+* `savePolicy` throws for a policy that is filtered or did not load completely
+* `loadFilteredPolicy` applies the filter you pass, also without the `filtered` option, and `isFiltered` is then `true`
+
+
+
 ### 1.3.1 (2026-12-24)
 
 Upgrade from any earlier version, then check your stored rules. See the release notes.
