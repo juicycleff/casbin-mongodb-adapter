@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-24)
 
 The [upgrade section](README.md#upgrading-from-1x) of the README lists what to check before you update.
 
