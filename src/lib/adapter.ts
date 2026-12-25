@@ -171,8 +171,8 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
    * removePolicy removes a policy rule from the storage.
    */
   public async removePolicy(_sec: string, ptype: string, rule: string[]) {
-    const line = this.deletePolicyLine(ptype, rule);
-    await this.getCollection().deleteOne(line);
+    // deleteMany, because 1.3.0 could leave duplicate rows for the same rule.
+    await this.getCollection().deleteMany(this.exactRuleFilter(ptype, rule));
   }
 
   /**
@@ -191,29 +191,24 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
   }
 
   /**
-   * removeFilteredPolicy removes many policy rules from the storage.
+   * removePolicies removes many policy rules from the storage.
    */
   public async removePolicies(
     _sec: string,
     ptype: string,
     rules: string[][]
   ): Promise<void> {
-    const lines = [];
-    for (const r of rules) {
-      lines.push(this.deletePolicyLine(ptype, r));
-    }
-
-    const promises: Array<Promise<any>> = [];
-
-    for (const line of lines) {
-      promises.push(this.getCollection().deleteOne(line));
-    }
-
-    await Promise.all(promises);
+    await Promise.all(
+      rules.map(rule =>
+        this.getCollection().deleteMany(this.exactRuleFilter(ptype, rule))
+      )
+    );
   }
 
   /**
    * removeFilteredPolicy removes policy rules that match the filter from the storage.
+   * A blank value matches anything, as it does in casbin. A filter made only of
+   * blanks would match every rule, so it is refused before anything is removed.
    */
   public async removeFilteredPolicy(
     _sec: string,
@@ -221,29 +216,22 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
     fieldIndex: number,
     ...fieldValues: string[]
   ) {
-    const line = {} as any;
+    if (fieldValues.length === 0) {
+      return;
+    }
 
-    line.ptype = ptype;
+    const filter: Filter<any> = { ptype };
+    fieldValues.forEach((value, i) => {
+      if (value !== '') {
+        filter[`v${fieldIndex + i}`] = value;
+      }
+    });
 
-    if (fieldIndex <= 0 && 0 < fieldIndex + fieldValues.length) {
-      line.v0 = fieldValues[0 - fieldIndex];
+    if (Object.keys(filter).length === 1) {
+      throw new Error('removeFilteredPolicy needs at least one value');
     }
-    if (fieldIndex <= 1 && 1 < fieldIndex + fieldValues.length) {
-      line.v1 = fieldValues[1 - fieldIndex];
-    }
-    if (fieldIndex <= 2 && 2 < fieldIndex + fieldValues.length) {
-      line.v2 = fieldValues[2 - fieldIndex];
-    }
-    if (fieldIndex <= 3 && 3 < fieldIndex + fieldValues.length) {
-      line.v3 = fieldValues[3 - fieldIndex];
-    }
-    if (fieldIndex <= 4 && 4 < fieldIndex + fieldValues.length) {
-      line.v4 = fieldValues[4 - fieldIndex];
-    }
-    if (fieldIndex <= 5 && 5 < fieldIndex + fieldValues.length) {
-      line.v5 = fieldValues[5 - fieldIndex];
-    }
-    await this.getCollection().deleteMany(line);
+
+    await this.getCollection().deleteMany(filter);
   }
 
   public async createDBIndex() {
@@ -336,9 +324,15 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
     return line;
   }
 
-  private deletePolicyLine(ptype: string, rule: string[]): CasbinRule {
-    const line = createCasbinRule({ includeTimestamps: false });
-    this.populateCasbinRule(line, ptype, rule);
-    return line;
+  /**
+   * Matches the stored rows for exactly this rule. Unused fields must be empty,
+   * so removing a short rule never removes a longer one.
+   */
+  private exactRuleFilter(ptype: string, rule: string[]): Filter<any> {
+    const filter: Filter<any> = { ptype };
+    for (let i = 0; i < 6; i++) {
+      filter[`v${i}`] = i < rule.length ? rule[i] : { $in: [null, ''] };
+    }
+    return filter;
   }
 }
