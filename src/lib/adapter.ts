@@ -1,4 +1,4 @@
-import { Helper, Model, BatchAdapter, FilteredAdapter } from 'casbin';
+import { Model, BatchAdapter, FilteredAdapter } from 'casbin';
 import {
   Collection,
   MongoClient,
@@ -19,6 +19,8 @@ interface MongoAdapterOptions {
 }
 
 const logger = logdown('CasbinMongoAdapter');
+
+const isMissing = (value: unknown) => value === undefined || value === null;
 
 /**
  * TypeORMAdapter represents the TypeORM adapter for policy storage.
@@ -289,14 +291,31 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
     }
   }
 
+  /**
+   * Adds a stored row to the model field by field. Going through a line of text
+   * would split values with commas and trim or unquote others, and a changed
+   * value can no longer be matched when the rule is removed.
+   */
   private loadPolicyLine(line: CasbinRule, model: Model) {
-    const result =
-      line.ptype +
-      ', ' +
-      [line.v0, line.v1, line.v2, line.v3, line.v4, line.v5]
-        .filter(n => n)
-        .join(', ');
-    Helper.loadPolicyLine(result, model);
+    const ptype = line.ptype || '';
+    const section = model.model.get(ptype.substring(0, 1));
+    const ast = section && section.get(ptype);
+    if (!ast) {
+      return;
+    }
+
+    const stored = [line.v0, line.v1, line.v2, line.v3, line.v4, line.v5];
+    while (stored.length > 0 && isMissing(stored[stored.length - 1])) {
+      stored.pop();
+    }
+
+    const rule = stored.map(value => (isMissing(value) ? '' : String(value)));
+    // Some tools fill unused fields with blanks. Drop those past the definition.
+    const size = ast.value.split(',').length;
+    while (rule.length > size && rule[rule.length - 1] === '') {
+      rule.pop();
+    }
+    ast.policy.push(rule);
   }
 
   private populateCasbinRule(
@@ -323,7 +342,7 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
   private exactRuleFilter(ptype: string, rule: string[]): Filter<any> {
     const filter: Filter<any> = { ptype };
     for (let i = 0; i < 6; i++) {
-      filter[`v${i}`] = i < rule.length ? rule[i] : { $in: [null, ''] };
+      filter[`v${i}`] = rule[i] ? rule[i] : { $in: [null, ''] };
     }
     return filter;
   }
