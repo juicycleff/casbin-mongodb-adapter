@@ -124,35 +124,27 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
    * savePolicy saves all policy rules to the storage.
    */
   public async savePolicy(model: Model) {
-    await this.clearCollection();
+    const policies = model.model.get('p');
+    if (!policies) {
+      return false;
+    }
 
-    let astMap = model.model.get('p');
+    // Models without roles have no 'g' section. That is not an error.
+    const roles = model.model.get('g');
     const lines: CasbinRule[] = [];
 
-    if (!astMap) {
-      return false;
-    }
-
-    for (const [ptype, ast] of astMap) {
-      for (const rule of ast.policy) {
-        const line = this.savePolicyLine(ptype, rule);
-        lines.push(line);
+    for (const astMap of roles ? [policies, roles] : [policies]) {
+      for (const [ptype, ast] of astMap) {
+        for (const rule of ast.policy) {
+          lines.push(this.savePolicyLine(ptype, rule));
+        }
       }
     }
 
-    astMap = model.model.get('g');
-    if (!astMap) {
-      return false;
-    }
+    // Clear only once the new rows are ready to be written.
+    await this.clearCollection();
 
-    for (const [ptype, ast] of astMap) {
-      for (const rule of ast.policy) {
-        const line = this.savePolicyLine(ptype, rule);
-        lines.push(line);
-      }
-    }
-
-    if (Array.isArray(lines) && lines.length > 0) {
+    if (lines.length > 0) {
       await this.getCollection().insertMany(lines);
     }
 
