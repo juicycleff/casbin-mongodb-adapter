@@ -1,95 +1,76 @@
-import { Model, BatchAdapter, FilteredAdapter } from 'casbin';
+import type {
+  BatchAdapter,
+  FilteredAdapter,
+  Model,
+  UpdatableAdapter,
+} from 'casbin';
 import {
-  Collection,
+  type Collection,
+  type Document,
+  type Filter,
   MongoClient,
-  MongoClientOptions,
-  Filter,
-  ObjectId
+  type MongoClientOptions,
+  ObjectId,
 } from 'mongodb';
-import logdown from 'logdown';
-import { CasbinRule, createCasbinRule } from './casbin-rule.entity';
+import {
+  exactFilter,
+  isMissing,
+  partialFilter,
+  toRow,
+  toRule,
+  toUpdate,
+} from './casbin-rule.entity.js';
 
-interface MongoAdapterOptions {
+export interface MongoAdapterOptions {
+  /** MongoDB connection string. */
   readonly uri: string;
+  /** Options for the MongoDB client. */
   readonly option?: MongoClientOptions;
-  readonly database: string;
-  readonly collection: string;
+  /** Defaults to `casbindb`. */
+  readonly database?: string;
+  /** Defaults to `casbin`. */
+  readonly collection?: string;
+  /**
+   * What `isFiltered` returns until a policy is loaded.
+   * `loadFilteredPolicy` works without it.
+   */
   readonly filtered?: boolean;
+  /** Prints index problems to the console. */
   readonly debug?: boolean;
 }
 
-const logger = logdown('CasbinMongoAdapter');
-
-const isMissing = (value: unknown) => value === undefined || value === null;
-
-/**
- * The fields every rule query looks at, whatever the length of the rule.
- */
-const commonFields = 6;
+/** How many rows one delete by id names, to stay far below the size limit. */
+const DELETE_BATCH = 10_000;
 
 /**
- * How many rows one delete by id names, to stay far below the size limit.
+ * Stores Casbin policy rules in a MongoDB collection, one document per rule.
  */
-const deleteBatch = 10000;
-
-/**
- * Every stored value that loads as the given one. Rows can hold numbers,
- * booleans and ObjectIds, and those load as text.
- */
-function storedForms(value: unknown): unknown[] {
-  if (isMissing(value) || value === '') {
-    return [null, ''];
-  }
-  const text = String(value);
-  const forms: unknown[] = [text];
-  if (String(Number(text)) === text) {
-    forms.push(Number(text));
-  }
-  if (text === 'true' || text === 'false') {
-    forms.push(text === 'true');
-  }
-  if (/^[0-9a-f]{24}$/.test(text)) {
-    forms.push(new ObjectId(text));
-  }
-  return forms;
-}
-
-/**
- * The number of values in the definition of a policy or role type.
- */
-const definitionSize = (ast: { value: string }) => ast.value.split(',').length;
-
-/**
- * TypeORMAdapter represents the TypeORM adapter for policy storage.
- */
-export class MongoAdapter implements FilteredAdapter, BatchAdapter {
+export class MongoAdapter
+  implements FilteredAdapter, BatchAdapter, UpdatableAdapter
+{
   /**
-   * newAdapter is the constructor.
-   * @param adapterOption
+   * Creates an adapter and connects it.
    */
-  public static async newAdapter(adapterOption: MongoAdapterOptions) {
-    const {
-      uri,
-      option,
-      collection = 'casbin',
-      database = 'casbindb',
-      filtered = false,
-      debug = false
-    } = adapterOption;
-
-    logger.state.isEnabled = debug;
-
-    const a = new MongoAdapter(uri, database, collection, filtered, option);
-    await a.open();
-    return a;
+  public static async newAdapter(
+    adapterOption: MongoAdapterOptions,
+  ): Promise<MongoAdapter> {
+    const adapter = new MongoAdapter(adapterOption);
+    try {
+      await adapter.open();
+    } catch (error) {
+      await adapter.close().catch(() => undefined);
+      throw error;
+    }
+    return adapter;
   }
 
-  public useFilter: boolean = false;
+  /** Whether the last policy was loaded with a filter. */
+  public useFilter: boolean;
 
-  private readonly databaseName: string;
   private readonly mongoClient: MongoClient;
+  private readonly databaseName: string;
   private readonly collectionName: string;
-  private lastLoadFiltered: boolean = false;
+  private readonly debug: boolean;
 
   /**
    * Models that hold only a part of the stored rules, because of a filter or a
@@ -98,356 +79,311 @@ export class MongoAdapter implements FilteredAdapter, BatchAdapter {
    */
   private readonly partialModels = new WeakSet<Model>();
 
-  private constructor(
-    uri: string,
-    database: string,
-    collection: string,
-    filtered: boolean,
-    option?: MongoClientOptions
-  ) {
+  private constructor({
+    uri,
+    option,
+    database = 'casbindb',
+    collection = 'casbin',
+    filtered = false,
+    debug = false,
+  }: MongoAdapterOptions) {
     if (!uri) {
       throw new Error('you must provide mongo URI to connect to!');
     }
-
-    // Cache the mongo uri and db name for later use
+    this.mongoClient = new MongoClient(uri, option);
     this.databaseName = database;
     this.collectionName = collection;
     this.useFilter = filtered;
-
-    try {
-      // Create a new MongoClient
-      this.mongoClient = new MongoClient(uri, option);
-    } catch (error) {
-      throw new Error((error as Error).message);
-    }
-  }
-
-  isFiltered(): boolean {
-    return this.useFilter || this.lastLoadFiltered;
-  }
-
-  public async close() {
-    try {
-      await this.mongoClient.close();
-    } catch (error) {
-      throw new Error('MongoDB is not connected');
-    }
+    this.debug = debug;
   }
 
   /**
-   * loadPolicy loads all policy rules from the storage.
+   * Tells Casbin whether the loaded policy is filtered. Casbin does not save a
+   * filtered policy.
    */
-  public async loadPolicy(model: Model) {
-    await this.loadFilteredPolicy(model);
+  public isFiltered(): boolean {
+    return this.useFilter;
   }
 
   /**
-   * loadFilteredPolicy loads the policy rules that match a MongoDB filter.
-   * Without a filter it loads all rules.
+   * Connects and creates the indexes. The adapter works without the indexes, so
+   * a database user who may not create them can still connect.
    */
-  public async loadFilteredPolicy(model: Model, filter?: Filter<any>) {
-    const query: Filter<any> = filter || {};
-    const filtered = Object.keys(query).length > 0;
-
-    this.partialModels.add(model);
-    if (filtered) {
-      this.lastLoadFiltered = true;
-    }
-
+  public async open(): Promise<void> {
+    await this.mongoClient.connect();
     try {
-      const lines = await this.getCollection()
-        .find(query)
-        .toArray();
-
-      for (const line of lines) {
-        this.loadPolicyLine(line as CasbinRule, model);
+      await this.createDBIndex();
+    } catch (error) {
+      if (this.debug) {
+        console.warn('casbin-mongodb-adapter: indexes not created', error);
       }
-    } catch (e) {
-      logger.error(e);
-      throw new Error((e as Error).message);
-    }
-
-    if (!filtered) {
-      this.lastLoadFiltered = false;
-      this.partialModels.delete(model);
     }
   }
 
+  public async close(): Promise<void> {
+    await this.mongoClient.close();
+  }
+
   /**
-   * savePolicy makes the collection hold exactly the rules of the model. Rows
-   * that are already right are not touched. New rows are written before old
-   * ones are deleted, so a save that fails never leaves fewer rules than before.
+   * Creates an index on each of the common fields.
    */
-  public async savePolicy(model: Model) {
+  public async createDBIndex(): Promise<void> {
+    const fields = ['ptype', 'v0', 'v1', 'v2', 'v3', 'v4', 'v5'];
+    await this.getCollection().createIndexes(
+      fields.map((name) => ({ key: { [name]: 1 } })),
+    );
+  }
+
+  /**
+   * Loads all rules into the model.
+   */
+  public async loadPolicy(model: Model): Promise<void> {
+    await this.load(model, {});
+  }
+
+  /**
+   * Loads the rules that match a MongoDB filter into the model. Without a
+   * filter it loads all rules.
+   *
+   * The filter goes to MongoDB as it is. Do not build it from unchecked input.
+   */
+  public async loadFilteredPolicy(
+    model: Model,
+    filter?: Filter<Document> | null,
+  ): Promise<void> {
+    await this.load(model, filter ?? {});
+  }
+
+  /**
+   * Makes the collection hold exactly the rules of the model. Rows that are
+   * already right are not touched. New rows are written before old ones are
+   * deleted, so a save that fails never leaves fewer rules than before.
+   */
+  public async savePolicy(model: Model): Promise<boolean> {
     const policies = model.model.get('p');
     if (!policies) {
       return false;
     }
-
     if (this.partialModels.has(model)) {
       throw new Error(
-        'Cannot save a policy that is filtered or did not load completely'
+        'Cannot save a policy that is filtered or did not load completely',
       );
     }
 
     // Models without roles have no 'g' section. That is not an error.
-    const roles = model.model.get('g');
-    const missing = new Map<
-      string,
-      { size: number; rows: Map<string, CasbinRule> }
-    >();
-
-    for (const astMap of roles ? [policies, roles] : [policies]) {
-      for (const [ptype, ast] of astMap) {
+    const roles = model.model.get('g') ?? [];
+    const missing = new Map(
+      [...policies, ...roles].map(([ptype, ast]) => {
         const size = definitionSize(ast);
-        const rows = new Map<string, CasbinRule>();
-        for (const rule of ast.policy) {
-          const line = this.savePolicyLine(ptype, rule);
-          rows.set(JSON.stringify(this.readRule(line, size)), line);
-        }
-        missing.set(ptype, { size, rows });
-      }
-    }
+        const rows = ast.policy.map((rule) => toRow(ptype, rule));
+        const byKey = new Map(
+          rows.map((row) => [JSON.stringify(toRule(row, size)), row]),
+        );
+        return [ptype, { size, rows: byKey }];
+      }),
+    );
 
     // With a priority effect the first matching rule wins, so the stored order
     // must follow the model: a row is kept only if it is next in line.
-    let ordered = false;
-    for (const ast of (model.model.get('e') || new Map()).values()) {
-      ordered = ordered || /priority/i.test(ast.value);
-    }
-
+    const ordered = [...(model.model.get('e')?.values() ?? [])].some((ast) =>
+      /priority/i.test(ast.value),
+    );
     const outdated: ObjectId[] = [];
-    const stored = await this.getCollection()
+    const stored = this.getCollection().find(
+      {},
       // A secondary may not have the latest rows.
-      .find({}, { readPreference: 'primary' })
-      .toArray();
-    for (const row of stored) {
+      { readPreference: 'primary' },
+    );
+    for (const row of await stored.toArray()) {
       const wanted = missing.get(String(row.ptype));
-      const key =
-        wanted && JSON.stringify(this.readRule(row as CasbinRule, wanted.size));
-      if (
-        wanted &&
+      const key = wanted && JSON.stringify(toRule(row, wanted.size));
+      const keep =
         key !== undefined &&
         (ordered
-          ? wanted.rows.keys().next().value === key
-          : wanted.rows.has(key))
-      ) {
-        wanted.rows.delete(key);
+          ? wanted?.rows.keys().next().value === key
+          : wanted?.rows.has(key));
+      if (keep) {
+        wanted?.rows.delete(key);
       } else {
         outdated.push(row._id);
       }
     }
 
-    const added: (CasbinRule & { _id: any })[] = [];
-    for (const { rows } of missing.values()) {
-      for (const line of rows.values()) {
-        added.push({ _id: new ObjectId() as any, ...line });
-      }
-    }
-
-    if (added.length > 0) {
-      try {
-        await this.getCollection().insertMany(added);
-      } catch (error) {
-        // The insert error is the one to report, also if this fails too.
-        await this.deleteByIds(added.map(row => row._id)).catch(
-          () => undefined
-        );
-        throw error;
-      }
-    }
+    await this.insertAll(
+      [...missing.values()].flatMap(({ rows }) => [...rows.values()]),
+    );
     await this.deleteByIds(outdated);
-
     return true;
   }
 
   /**
-   * addPolicy adds a policy rule to the storage.
+   * Adds a rule.
    */
-  public async addPolicy(_sec: string, ptype: string, rule: string[]) {
-    const line = this.savePolicyLine(ptype, rule);
-    await this.getCollection().insertOne(line);
+  public async addPolicy(
+    _sec: string,
+    ptype: string,
+    rule: string[],
+  ): Promise<void> {
+    await this.getCollection().insertOne(toRow(ptype, rule));
   }
 
   /**
-   * removePolicy removes a policy rule from the storage.
-   */
-  public async removePolicy(_sec: string, ptype: string, rule: string[]) {
-    // deleteMany, because 1.3.0 could leave duplicate rows for the same rule.
-    await this.getCollection().deleteMany(this.exactRuleFilter(ptype, rule));
-  }
-
-  /**
-   * addPolicies adds many policies with rules to the storage.
+   * Adds many rules, or none of them if one cannot be stored.
    */
   public async addPolicies(
     _sec: string,
     ptype: string,
-    rules: string[][]
+    rules: string[][],
   ): Promise<void> {
-    const lines = [];
-    for (const r of rules) {
-      lines.push(this.savePolicyLine(ptype, r));
-    }
-    await this.getCollection().insertMany(lines);
+    await this.insertAll(rules.map((rule) => toRow(ptype, rule)));
   }
 
   /**
-   * removePolicies removes many policy rules from the storage.
+   * Replaces a rule with another one.
+   */
+  public async updatePolicy(
+    _sec: string,
+    ptype: string,
+    oldRule: string[],
+    newRule: string[],
+  ): Promise<void> {
+    // updateMany, because there can be duplicate rows for the same rule.
+    const { matchedCount } = await this.getCollection().updateMany(
+      exactFilter(ptype, oldRule),
+      toUpdate(oldRule, newRule),
+    );
+    if (matchedCount === 0) {
+      throw new Error('The rule to update is not in the database');
+    }
+  }
+
+  /**
+   * Removes a rule and any duplicates of it.
+   */
+  public async removePolicy(
+    _sec: string,
+    ptype: string,
+    rule: string[],
+  ): Promise<void> {
+    await this.getCollection().deleteMany(exactFilter(ptype, rule));
+  }
+
+  /**
+   * Removes many rules and any duplicates of them.
    */
   public async removePolicies(
     _sec: string,
     ptype: string,
-    rules: string[][]
+    rules: string[][],
   ): Promise<void> {
-    await Promise.all(
-      rules.map(rule =>
-        this.getCollection().deleteMany(this.exactRuleFilter(ptype, rule))
-      )
+    if (rules.length === 0) {
+      return;
+    }
+    await this.getCollection().bulkWrite(
+      rules.map((rule) => ({
+        deleteMany: { filter: exactFilter(ptype, rule) },
+      })),
+      { ordered: false },
     );
   }
 
   /**
-   * removeFilteredPolicy removes policy rules that match the filter from the storage.
-   * A blank value matches anything, as it does in casbin. A filter made only of
-   * blank or missing values could match every rule, so it is refused before
-   * anything is removed. Values are text: objects and arrays are refused.
+   * Removes the rules that match the given values. A blank value matches
+   * anything, as it does in Casbin. A filter made only of blanks would match
+   * every rule, so it is refused before anything is removed.
    */
   public async removeFilteredPolicy(
     _sec: string,
     ptype: string,
     fieldIndex: number,
     ...fieldValues: string[]
-  ) {
+  ): Promise<void> {
     if (fieldValues.length === 0) {
       return;
     }
-
-    if (fieldValues.every(value => isMissing(value) || value === '')) {
+    if (fieldValues.some(isMissing)) {
+      throw new Error(
+        'removeFilteredPolicy got a missing value. Use a blank string to match anything',
+      );
+    }
+    if (fieldValues.every((value) => value === '')) {
       throw new Error('removeFilteredPolicy needs at least one value');
     }
-
-    const filter: Filter<any> = { ptype: String(ptype) };
-    fieldValues.forEach((value: unknown, i) => {
-      if (Array.isArray(value) || String(value) === '[object Object]') {
-        throw new TypeError('removeFilteredPolicy values must be text');
-      }
-      if (value !== '') {
-        filter[`v${fieldIndex + i}`] = { $in: storedForms(value) };
-      }
-    });
-
-    await this.getCollection().deleteMany(filter);
-  }
-
-  public async createDBIndex() {
-    try {
-      const indexFields: string[] = [
-        'ptype',
-        'v0',
-        'v1',
-        'v2',
-        'v3',
-        'v4',
-        'v5'
-      ];
-
-      for (const name of indexFields) {
-        await this.getCollection().createIndex({ [name]: 1 });
-      }
-      logger.info('Indexes created');
-    } catch (e) {
-      logger.error(e);
-    }
-  }
-
-  async open() {
-    try {
-      await this.mongoClient.connect();
-      await this.createDBIndex();
-    } catch (error) {
-      throw new Error((error as Error).message);
-    }
+    await this.getCollection().deleteMany(
+      partialFilter(ptype, fieldIndex, fieldValues),
+    );
   }
 
   private getCollection(): Collection {
+    return this.mongoClient
+      .db(this.databaseName)
+      .collection(this.collectionName);
+  }
+
+  private async load(model: Model, filter: Filter<Document>): Promise<void> {
+    const filtered = Object.keys(filter).length > 0;
+    this.partialModels.add(model);
+    if (filtered) {
+      this.useFilter = true;
+    }
+
+    const rows = await this.getCollection().find(filter).toArray();
+
+    // A rule can be stored twice, or be in the model already when a filtered
+    // policy is loaded in steps. Casbin expects it once.
+    const known = new Map<unknown, Set<string>>();
+    for (const row of rows) {
+      const ptype = String(row.ptype);
+      const ast = model.model.get(ptype.substring(0, 1))?.get(ptype);
+      if (!ast) {
+        continue;
+      }
+      let keys = known.get(ast);
+      if (!keys) {
+        keys = new Set(ast.policy.map((rule) => JSON.stringify(rule)));
+        known.set(ast, keys);
+      }
+      const rule = toRule(row, definitionSize(ast));
+      const key = JSON.stringify(rule);
+      if (!keys.has(key)) {
+        keys.add(key);
+        ast.policy.push(rule);
+      }
+    }
+
+    if (!filtered) {
+      this.useFilter = false;
+      this.partialModels.delete(model);
+    }
+  }
+
+  /** Inserts all rows. If that fails, removes the ones already written. */
+  private async insertAll(rows: Document[]): Promise<void> {
+    if (rows.length === 0) {
+      return;
+    }
+    const withIds = rows.map((row) => ({ _id: new ObjectId(), ...row }));
     try {
-      return this.mongoClient
-        .db(this.databaseName)
-        .collection(this.collectionName);
-    } catch {
-      throw new Error('MongoDB is not connected');
+      await this.getCollection().insertMany(withIds);
+    } catch (error) {
+      // The insert error is the one to report, also if this fails too.
+      await this.deleteByIds(withIds.map((row) => row._id)).catch(
+        () => undefined,
+      );
+      throw error;
     }
   }
 
-  private async deleteByIds(ids: ObjectId[]) {
-    for (let i = 0; i < ids.length; i += deleteBatch) {
-      await this.getCollection().deleteMany({
-        _id: { $in: ids.slice(i, i + deleteBatch) }
-      });
+  private async deleteByIds(ids: ObjectId[]): Promise<void> {
+    for (let i = 0; i < ids.length; i += DELETE_BATCH) {
+      const batch = ids.slice(i, i + DELETE_BATCH);
+      const filter: Filter<Document> = { _id: { $in: batch } };
+      await this.getCollection().deleteMany(filter);
     }
   }
+}
 
-  /**
-   * Adds a stored row to the model.
-   */
-  private loadPolicyLine(line: CasbinRule, model: Model) {
-    const ptype = line.ptype || '';
-    const section = model.model.get(ptype.substring(0, 1));
-    const ast = section && section.get(ptype);
-    if (ast) {
-      ast.policy.push(this.readRule(line, definitionSize(ast)));
-    }
-  }
-
-  /**
-   * Reads a rule from a row field by field. Going through a line of text would
-   * split values with commas and trim or unquote others, and a changed value
-   * can no longer be matched when the rule is removed.
-   */
-  private readRule(line: CasbinRule, size: number): string[] {
-    const stored: unknown[] = [];
-    for (let i = 0; i < commonFields || `v${i}` in line; i++) {
-      stored.push(line[`v${i}`]);
-    }
-    while (stored.length > 0 && isMissing(stored[stored.length - 1])) {
-      stored.pop();
-    }
-
-    const rule = stored.map(value => (isMissing(value) ? '' : String(value)));
-    // Some tools fill unused fields with blanks. Drop those past the definition.
-    while (rule.length > size && rule[rule.length - 1] === '') {
-      rule.pop();
-    }
-    return rule;
-  }
-
-  /**
-   * Stores every value of a rule as text, without gaps between the fields.
-   */
-  private savePolicyLine(ptype: string, rule: string[]): CasbinRule {
-    const line = createCasbinRule({ includeTimestamps: true });
-    line.ptype = ptype;
-
-    let size = rule.length;
-    while (size > 0 && isMissing(rule[size - 1])) {
-      size--;
-    }
-    for (let i = 0; i < size; i++) {
-      line[`v${i}`] = isMissing(rule[i]) ? '' : String(rule[i]);
-    }
-    return line;
-  }
-
-  /**
-   * Matches the stored rows for exactly this rule. Unused fields must be empty,
-   * so removing a short rule never removes a longer one.
-   */
-  private exactRuleFilter(ptype: string, rule: string[]): Filter<any> {
-    const filter: Filter<any> = { ptype: String(ptype) };
-    for (let i = 0; i <= Math.max(commonFields, rule.length); i++) {
-      filter[`v${i}`] = { $in: storedForms(rule[i]) };
-    }
-    return filter;
-  }
+/** The number of values in the definition of a policy or role type. */
+function definitionSize(ast: { readonly value: string }): number {
+  return ast.value.split(',').length;
 }
