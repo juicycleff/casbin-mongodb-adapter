@@ -3,6 +3,8 @@
  */
 export interface CasbinRule {
   ptype?: string;
+  // A rule can have more values than the six named here.
+  [field: string]: string | undefined;
   v0?: string;
   v1?: string;
   v2?: string;
